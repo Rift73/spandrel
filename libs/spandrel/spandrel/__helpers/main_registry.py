@@ -34,6 +34,7 @@ from ..architectures import (
     DnCNN,
     DRUNet,
     FFTformer,
+    FlashRelay,
     GaterV3,
     GFISRv2,
     HVICIDNet,
@@ -127,4 +128,5 @@ MAIN_REGISTRY.add(
     ArchSupport.from_architecture(FIGSR.FIGSRArch()),
     ArchSupport.from_architecture(GFISRv2.GFISRv2Arch()),
     ArchSupport.from_architecture(HEART.HEARTArch()),
+    ArchSupport.from_architecture(FlashRelay.FlashRelayArch()),
 )
