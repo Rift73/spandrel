@@ -1,0 +1,9 @@
+kernels.ptx is compiled from kernels.cu and common.cuh with
+
+    nvcc -ptx -arch=sm_80 -O3 --use_fast_math -std=c++17 -o kernels.ptx kernels.cu
+
+by nvcc release 13.1, V13.1.80 (build cuda_13.1.r13.1/compiler.36836380_0) with MSVC 14.44
+on Windows. Its .version line is then set from 9.1 to 8.0.
+
+scripts/compile_flashrelay_kernels.py does both steps, and with --check compares the
+result with this folder's file.

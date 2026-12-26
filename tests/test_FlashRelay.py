@@ -17,7 +17,7 @@ skip_if_unchanged(__file__)
 # two states the model's own workflow writes: as trained (unfolded) and fully
 # folded for export.
 
-VERSIONS = [1, 2]
+VERSIONS = [1, 2, 3]
 
 
 def noisy_model(arch_version: int, seed: int = 0) -> FlashRelay:
@@ -104,27 +104,6 @@ def test_load_matches_converter(
     assert torch.equal(output, expected)
 
 
-def test_plain_load_of_folded_file_is_wrong(
-    source: FlashRelay,
-    states: dict[str, dict[str, torch.Tensor]],
-    image: torch.Tensor,
-    expected: torch.Tensor,
-):
-    # The reason for the loading order: a folded file has no `wn_gain` keys, and
-    # loaded into an unfolded model it gets the x4 slow gains a second time.
-    with pytest.raises(RuntimeError, match="wn_gain"):
-        flashrelay(arch_version=source.arch_version).load_state_dict(
-            states["folded"], strict=True
-        )
-
-    model = flashrelay(arch_version=source.arch_version).eval()
-    model.fold_weight_norms()
-    model.load_state_dict(states["folded"], strict=True)
-    assert not torch.allclose(
-        run(model.prepare_for_export(), image), expected, atol=1e-3
-    )
-
-
 def test_orig_mod_prefix(
     states: dict[str, dict[str, torch.Tensor]],
     image: torch.Tensor,
@@ -187,19 +166,26 @@ def test_folded_file_with_small_norm_weights(image: torch.Tensor):
     assert descriptor.architecture.id == "FlashRelay"
     assert torch.equal(run(descriptor.model, image), run(folded, image))
 
+    # The architecture's own load_state_dict judges the folds of a v1 file by
+    # those magnitudes: it applies the x4 slow gains a second time.
+    plain = flashrelay(arch_version=1).eval()
+    plain.load_state_dict(state, strict=True)
+    assert not torch.allclose(
+        run(plain.prepare_for_export(), image), run(folded, image), atol=1e-3
+    )
+
 
 def marker(state: dict[str, torch.Tensor]) -> list[int]:
     return state["_flashrelay_schema"].tolist()
 
 
-def test_marker_only_in_v2(
-    source: FlashRelay, states: dict[str, dict[str, torch.Tensor]]
-):
-    if source.arch_version == 1:
+def test_marker_from_v2(source: FlashRelay, states: dict[str, dict[str, torch.Tensor]]):
+    version = source.arch_version
+    if version == 1:
         assert not any("_flashrelay_schema" in s for s in states.values())
     else:
-        assert marker(states["unfolded"]) == [2, 0, 0]
-        assert marker(states["folded"]) == [2, 1, 1]
+        assert marker(states["unfolded"]) == [version, 0, 0]
+        assert marker(states["folded"]) == [version, 1, 1]
 
 
 def test_descriptor_round_trip(
@@ -211,22 +197,22 @@ def test_descriptor_round_trip(
     # The descriptor's own state dict (a prepared model's) loads again to the
     # same output.
     state = MAIN_REGISTRY.load(states["unfolded"]).model.state_dict()
-    if source.arch_version == 2:
-        assert marker(state) == [2, 1, 1]
+    if source.arch_version >= 2:
+        assert marker(state) == [source.arch_version, 1, 1]
     again = MAIN_REGISTRY.load(state)
     assert torch.equal(run(again.model, image), expected)
 
 
-@pytest.fixture(scope="module")
-def v2_source() -> FlashRelay:
-    return noisy_model(2)
+@pytest.fixture(scope="module", params=[2, 3], ids=lambda v: f"v{v}")
+def v2_source(request: pytest.FixtureRequest) -> FlashRelay:
+    return noisy_model(request.param)
 
 
 def test_v2_partly_folded(v2_source: FlashRelay, image: torch.Tensor):
     # Slow gains folded, weight norms not: the marker says so.
     partial = copy.deepcopy(v2_source).fold_for_export()
     state = partial.state_dict()
-    assert marker(state) == [2, 1, 0]
+    assert marker(state) == [v2_source.arch_version, 1, 0]
     assert any(k.endswith(".wn_gain") for k in state)
 
     descriptor = MAIN_REGISTRY.load(state)
@@ -253,7 +239,7 @@ def test_v2_interpolated_marker(
 
     descriptor = MAIN_REGISTRY.load(mixed)
     expected = run(copy.deepcopy(v2_source).prepare_for_export(), image)
-    assert marker(descriptor.model.state_dict()) == [2, 1, 1]
+    assert marker(descriptor.model.state_dict()) == [v2_source.arch_version, 1, 1]
     assert torch.allclose(run(descriptor.model, image), expected, atol=1e-5)
 
 
@@ -261,7 +247,7 @@ def test_v2_interpolated_marker(
     "schema, match",
     [
         ([2, 1, 1], "Inconsistent"),
-        ([3, 0, 0], "Unsupported"),
+        ([4, 0, 0], "Unsupported"),
     ],
 )
 def test_v2_inconsistent_marker(v2_source: FlashRelay, schema: list[int], match: str):
@@ -272,4 +258,36 @@ def test_v2_inconsistent_marker(v2_source: FlashRelay, schema: list[int], match:
         "_flashrelay_schema": torch.tensor(schema, dtype=torch.int32),
     }
     with pytest.raises(ValueError, match=match):
+        MAIN_REGISTRY.load(state)
+
+
+def test_v3_layout(states: dict[str, dict[str, torch.Tensor]], source: FlashRelay):
+    # Version 3 replaces the detail head's gate and output convolutions with
+    # split luma and chroma ones, and adds a per-origin tail bias and the query
+    # smoothing gate of one trunk block.
+    v3_only = {
+        "tail_origin_bias",
+        "groups.1.blocks.2.smooth_q_gate.weight",
+        "groups.1.blocks.2.smooth_q_gate.bias",
+        "phase_head.gate_dw_luma.weight",
+        "phase_head.gate_smooth_scale",
+        "phase_head.out_y.weight",
+        "phase_head.out_cdc.weight",
+        "phase_head.out_cac.weight",
+    }
+    before_v3 = {"phase_head.gate_dw.weight", "phase_head.out_conv.weight"}
+    for state in states.values():
+        keys = set(state)
+        if source.arch_version == 3:
+            assert v3_only <= keys
+            assert not before_v3 & keys
+        else:
+            assert not v3_only & keys
+            assert before_v3 <= keys
+
+
+def test_v3_without_marker():
+    state = dict(flashrelay(arch_version=3).state_dict())
+    del state["_flashrelay_schema"]
+    with pytest.raises(ValueError, match="version 3 keys"):
         MAIN_REGISTRY.load(state)

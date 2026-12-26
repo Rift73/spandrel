@@ -45,6 +45,8 @@ license-files = ["LICENSE"]
 [tool.setuptools.package-data]
 # the original license of each vendored file
 "spandrel.architectures" = ["*/__arch/*LICENSE*"]
+# compiled kernels, with their sources
+"spandrel.architectures.FlashRelayFamilies.__arch.cuda" = ["*.ptx", "*.ptx.txt", "*.cu", "*.cuh"]
 "spandrel.util.timm" = ["LICENSE"]
 
 [tool.setuptools.dynamic]

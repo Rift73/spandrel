@@ -35,6 +35,7 @@ from ..architectures import (
     DRUNet,
     FFTformer,
     FlashRelay,
+    FlashRelayFamilies,
     GaterV3,
     GFISRv2,
     HVICIDNet,
@@ -128,5 +129,8 @@ MAIN_REGISTRY.add(
     ArchSupport.from_architecture(FIGSR.FIGSRArch()),
     ArchSupport.from_architecture(GFISRv2.GFISRv2Arch()),
     ArchSupport.from_architecture(HEART.HEARTArch()),
+    # Before FlashRelay: their files hold all the keys FlashRelay checks for as well.
+    ArchSupport.from_architecture(FlashRelayFamilies.FlashRelayDetailsArch()),
+    ArchSupport.from_architecture(FlashRelayFamilies.FlashRelayDenoiseArch()),
     ArchSupport.from_architecture(FlashRelay.FlashRelayArch()),
 )

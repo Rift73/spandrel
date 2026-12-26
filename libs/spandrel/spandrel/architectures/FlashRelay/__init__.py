@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import Any
+
 import torch
+from torch import nn
 from typing_extensions import override
 
 from spandrel.util import KeyCondition
@@ -14,7 +18,6 @@ from ...__helpers.model_descriptor import (
 from .__arch.flashrelay_arch import (
     FlashRelay,
     detect_checkpoint_schema,
-    flashrelay,
     normalize_state_dict,
 )
 
@@ -37,6 +40,28 @@ _REJECTED = (
 
 _SCHEMA_KEY = "_flashrelay_schema"
 
+# Keys only version 3 has (its split luma/chroma detail head and per-origin tail
+# bias). Every version 3 file carries the marker.
+_V3_KEYS = ("tail_origin_bias", "phase_head.out_y.weight")
+
+
+class _LoadedFlashRelay(FlashRelay):
+    """A FlashRelay model that loads a state dict as it is.
+
+    FlashRelay's own `load_state_dict` sets the model up again from its reading
+    of the file, and judges the folds of a v1 file (no marker) by its LayerNorm
+    magnitudes: a trained v1 file, folded, can read as unfolded and get the x4
+    slow gains a second time. The loader sets the model up from the file's keys
+    before loading, and the descriptor loads the prepared (folded) model's own
+    state dict into it again.
+    """
+
+    @override
+    def load_state_dict(
+        self, state_dict: Mapping[str, Any], strict: bool = True, assign: bool = False
+    ) -> Any:
+        return nn.Module.load_state_dict(self, state_dict, strict=strict, assign=assign)
+
 
 class FlashRelayArch(Architecture[FlashRelay]):
     def __init__(self) -> None:
@@ -51,8 +76,8 @@ class FlashRelayArch(Architecture[FlashRelay]):
 
     @override
     def load(self, state_dict: StateDict) -> ImageModelDescriptor[FlashRelay]:
-        """Load a v2 file (its `_flashrelay_schema` marker holds the version and
-        which of the two folds, slow gains and weight norms, are applied) or a v1
+        """Load a v2 or v3 file (its `_flashrelay_schema` marker holds the version
+        and which of the two folds, slow gains and weight norms, are applied) or a v1
         file (no marker: a training checkpoint holds `.wn_gain` keys and nothing is
         folded; a prepared one has no `.wn_gain` key and both folds are applied).
         A v1 file with only one fold applied is not supported: no exact sign in its
@@ -76,23 +101,28 @@ class FlashRelayArch(Architecture[FlashRelay]):
                 state_dict
             )
         else:
+            v3_keys = [key for key in _V3_KEYS if key in state_dict]
+            if v3_keys:
+                raise ValueError(
+                    "The weights hold FlashRelay version 3 keys"
+                    f" ({', '.join(v3_keys)}) but no {_SCHEMA_KEY} marker."
+                )
             version = 1
             slow_gains_folded = weight_norms_folded = not any(
                 key.endswith(".wn_gain") for key in state_dict
             )
 
-        # The version is explicit: an unlocked model would adapt itself to a v1
-        # file by the LayerNorm magnitudes, which misjudge trained v1 files.
-        model = flashrelay(scale=2, use_check=False, arch_version=version)
+        model = _LoadedFlashRelay(scale=2, use_check=False, arch_version=version)
         # Eval before any device move: a model in training mode moved to CUDA
         # may load the optional training kernels.
         model.eval()
         # A folded file loaded into an unfolded model would get the x4 slow
-        # gains a second time: fold the fresh model the way the file is folded.
-        if slow_gains_folded:
-            model.fold_for_export()
-        if weight_norms_folded:
-            model.fold_weight_norms()
+        # gains a second time: set the fresh model up the way the file is folded.
+        model._reconfigure_for_schema(
+            version,
+            slow_gains_folded=slow_gains_folded,
+            wn_folded=weight_norms_folded,
+        )
         model.load_state_dict(state_dict, strict=True)
         model.prepare_for_export()
         model.requires_grad_(False)
@@ -107,8 +137,8 @@ class FlashRelayArch(Architecture[FlashRelay]):
             tags=[],
             # With trained v1 weights, FP16 gives non-finite output on an RTX 5090;
             # BF16 stays within 0.5 % relative L2 of FP32 there (256 and 576 px)
-            # and on the CPU (256 px). No trained v2 file was available to test,
-            # so FP16 stays off for both versions.
+            # and on the CPU (256 px). No trained v2 or v3 file was available to
+            # test, so FP16 stays off for every version.
             supports_half=False,
             supports_bfloat16=True,
             scale=2,
